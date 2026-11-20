@@ -23,6 +23,7 @@ Requiere openpyxl. Solo lee Qdrant (no correr con el servicio /retrieve activo).
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import re
 import statistics
@@ -65,6 +66,23 @@ VARIANTS = [
     ("B-sin-rerank", "B · sin rerank", False, False),
     ("C-rerank", "C · con rerank (LB-1)", True, True),
     ("C-sin-rerank", "C · sin rerank", True, False),
+    # Prueba de un factor sobre la base sin rerank: profundidad de cada lista (prefetch) 20 → 50,
+    # manteniendo 20 candidatos. En C también afecta la búsqueda jerárquica (max(prefetch_k, 20)).
+    ("B-sin-rerank-pf50", "B · sin rerank · prefetch 50", False, False, {"prefetch_k": 50}),
+    ("C-sin-rerank-pf50", "C · sin rerank · prefetch 50", True, False, {"prefetch_k": 50}),
+    # Prueba de un factor: artículos base que pasan al contexto (top_k) 5 → 8, mismo presupuesto de tokens.
+    ("B-sin-rerank-k8", "B · sin rerank · top_k 8", False, False, {"top_k": 8}),
+    ("C-sin-rerank-k8", "C · sin rerank · top_k 8", True, False, {"top_k": 8}),
+]
+
+# Comparaciones pareadas: (tratamiento, control, etiqueta del factor).
+PAIRS = [
+    ("B-rerank", "B-sin-rerank", "B · rerank"),
+    ("C-rerank", "C-sin-rerank", "C · rerank"),
+    ("B-sin-rerank-pf50", "B-sin-rerank", "B · prefetch 50"),
+    ("C-sin-rerank-pf50", "C-sin-rerank", "C · prefetch 50"),
+    ("B-sin-rerank-k8", "B-sin-rerank", "B · top_k 8"),
+    ("C-sin-rerank-k8", "C-sin-rerank", "C · top_k 8"),
 ]
 
 
@@ -324,7 +342,7 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
                "Mayor rango aportado por jerarquía", "Tokens contexto", "Tiempo total (ms)", "Rerank (ms)",
                "Jerarquía (ms)", "Ref. Guía: Top-5 fragmentos → artículo", "Ref. Recall@1 fragm.",
                "Ref. Recall@3 fragm.", "Ref. Recall@5 fragm.", "Ref. RR fragm.", "Avisos"]
-    for key, label, hier, _ in variants:
+    for key, label, hier, *_ in variants:
         rows = []
         for item in gold:
             r = (results or {}).get(key, {}).get(item["id"])
@@ -398,7 +416,7 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
             ws.append(line)
         ws.append([])
     if meta.get("comparisons"):
-        ws.append(["Comparación pareada con y sin rerank (Wilcoxon; victorias / derrotas / empates del rerank)"])
+        ws.append(["Comparación pareada: variante frente a su control (Wilcoxon; victorias / derrotas / empates de la variante)"])
         ws[f"A{ws.max_row}"].font = Font(bold=True)
         for line in meta["comparisons"]:
             ws.append(line)
@@ -488,6 +506,17 @@ def main() -> None:
     if args.variants and all(v.startswith("C-") for v in args.variants.split(",")):
         methodology.insert(0, ["Alcance", "Libro solo con la arquitectura C (RAG jerárquico, la integrada en la app), "
                                           "con y sin rerank. Mismos resultados que el libro completo de B y C."])
+    if args.variants and "pf50" in args.variants:
+        methodology.insert(0, ["Alcance", "Prueba de un factor sobre la recuperación sin rerank: prefetch_k (resultados de "
+                                          "cada buscador antes de la fusión RRF) 20 → 50, con 20 candidatos, top_k 5 y el "
+                                          "resto de LB-1 fijo. En C también amplía la búsqueda jerárquica. Control: B y C "
+                                          "sin rerank con prefetch 20, ejecutados en la misma corrida."])
+    if args.variants and "k8" in args.variants:
+        methodology.insert(0, ["Alcance", "Prueba de un factor sobre la recuperación sin rerank: top_k (fragmentos base "
+                                          "que se suben a artículos y pasan al contexto) 5 → 8, con el mismo presupuesto "
+                                          "de 4.000 tokens y el resto de LB-1 fijo. En C, más artículos base también "
+                                          "pueden cambiar las normas desde las que sube la capa jerárquica. Control: B y C "
+                                          "sin rerank con top_k 5, ejecutados en la misma corrida."])
     meta = {"baseline": CURRENT_BASELINE.id, "methodology": methodology,
             "fecha": datetime.now().strftime("%Y-%m-%d %H:%M")}
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -529,11 +558,14 @@ def main() -> None:
 
     t0 = time.perf_counter()
     engine = RetrievalEngine.from_config(config)
+    base_params = engine.params
     print(f"Recursos cargados en {time.perf_counter() - t0:.1f} s")
     results: dict[str, dict[str, dict]] = {}
     raw = open(args.out_dir / "resultados.jsonl", "w", encoding="utf-8")
     try:
-        for key, label, hier, rr in variants:
+        for key, label, hier, rr, *rest in variants:
+            engine.params = dataclasses.replace(base_params, **(rest[0] if rest else {}))
+            print(f"{key}: {engine.params.to_dict()}", flush=True)
             results[key] = {}
             for item in items:
                 out = engine.retrieve(item["pregunta"], rerank=rr, hierarchy=hier)
@@ -551,9 +583,8 @@ def main() -> None:
 
 def finish(args, gold, results, meta) -> None:
     comparisons = []
-    archs = sorted({v.split("-")[0] for v in args.variants.split(",")}) if args.variants else ("B", "C")
-    for arch in archs:
-        on, off = results.get(f"{arch}-rerank"), results.get(f"{arch}-sin-rerank")
+    for treat, control, arch in PAIRS:
+        on, off = results.get(treat), results.get(control)
         if not on or not off:
             continue
         ids = [i for i in on if i in off]
@@ -564,7 +595,7 @@ def finish(args, gold, results, meta) -> None:
             a = [off[i][mkey] or 0 for i in ids]
             b = [on[i][mkey] or 0 for i in ids]
             wlt, test = _wilcoxon(a, b)
-            comparisons.append([f"{arch} · {mlabel}", f"sin {statistics.fmean(a):.3f} → con {statistics.fmean(b):.3f}",
+            comparisons.append([f"{arch} · {mlabel}", f"control {statistics.fmean(a):.3f} → variante {statistics.fmean(b):.3f}",
                                 wlt, test])
     meta["comparisons"] = comparisons
     wanted = set(args.variants.split(",")) if args.variants else None
