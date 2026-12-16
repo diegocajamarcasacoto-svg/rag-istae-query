@@ -1,23 +1,16 @@
-"""Prueba de recall de la etapa /retrieve (B y C, con y sin rerank) contra el Gold Standard v4.
+"""Evaluación de recall de /retrieve contra el Gold Standard v4: LB-1 frente a LB-2.
 
-Dos pasos:
+Arquitectura C (RAG jerárquico) sin rerank, la que usa la app. Cada línea base se toma de
+``query.baseline.PROFILES``, igual que en el servicio. Sin LLM.
 
-    python scripts/eval_recall_retrieve.py material   # Excel con el material (sin resultados)
-    python scripts/eval_recall_retrieve.py run        # ejecuta las 4 variantes y llena el Excel
+    python scripts/eval_recall_retrieve.py run                  # las 50 preguntas con las dos líneas base
+    python scripts/eval_recall_retrieve.py run --sin-tildes     # las mismas preguntas, escritas sin tildes
+    python scripts/eval_recall_retrieve.py recompute            # métricas y Excel desde resultados.jsonl
 
-Variantes (parámetros LB-1 fijos, solo cambia un factor):
-    B-rerank (LB-1), B-sin-rerank, C-rerank (LB-1), C-sin-rerank.
+Métricas, sobre los artículos deduplicados del contexto (lo que recibe el LLM): Recall@1/3/5, RR, recall de
+fuentes y de artículos, precisión, aportes y ruido de la capa jerárquica, y norma y artículo de mayor rango.
 
-Métricas (definición de la hoja «Guía» del Gold Standard):
-    - Recall@k (k = 1, 3, 5): fuentes esperadas (Fuente 1 y Fuente 2) con al menos un
-      fragmento de sus artículos entre los k primeros fragmentos que pasan al contexto
-      (orden del rerank, o de RRF sin rerank). Se mide a nivel de artículo vía units.jsonl.
-    - Diseño acordado para la decisión del rerank (README, «Decisión pendiente»):
-      recall y precisión de los artículos esperados en el contexto final, posición del
-      primer pertinente (RR), tokens y, en C, aportes y ruido de la capa jerárquica.
-    - Norma y artículo de mayor rango: si llegan al contexto final y si los aportó la capa jerárquica.
-
-Requiere openpyxl. Solo lee Qdrant (no correr con el servicio /retrieve activo).
+Requiere openpyxl (y scipy para Wilcoxon). Solo lee Qdrant; no correr con el servicio /retrieve activo.
 """
 
 from __future__ import annotations
@@ -34,15 +27,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from query.baseline import CURRENT_BASELINE  # noqa: E402
+from query.baseline import LB1  # noqa: E402
 from query.config import load_config  # noqa: E402
 from query.hierarchy import load_catalog  # noqa: E402
 from query.hierarchy.expansion import hierarchy_targets  # noqa: E402
 from query.units import load_units  # noqa: E402
 
 GOLD_NAME = "Gold_Standard_Bateria_Pruebas_TFM_v4.xlsx"
-OUT_DIR = ROOT / "logs/recall_retrieve"
-WORKBOOK = "Pruebas_Recall_Retrieve_LB1.xlsx"
+OUT_DIR = ROOT / "logs/evaluacion_lb1_lb2"
+WORKBOOK = "Evaluacion_LB1_LB2.xlsx"
 DOC_RE = re.compile(r"\b((?:EXT|INT)\d{2})\b")
 
 # Fuentes que no se citan por artículo (secciones, indicadores, numerales) o cuya
@@ -60,12 +53,18 @@ OVERRIDES: dict[tuple[str, str], tuple[list[str], str]] = {
                        "Cap. VII: el art. 39 repetido quedó dentro de INT20-art40 y el art. 40 repetido es INT20-art40-2"),
 }
 
-VARIANTS = [
-    ("B-rerank", "B · con rerank (LB-1)", False, True),
-    ("B-sin-rerank", "B · sin rerank", False, False),
-    ("C-rerank", "C · con rerank (LB-1)", True, True),
-    ("C-sin-rerank", "C · sin rerank", True, False),
-]
+# (clave en resultados.jsonl, etiqueta, línea base de query.baseline.PROFILES)
+CONTROL, TREATMENT = "C-sin-rerank", "C-LB2"
+VARIANTS = [(CONTROL, "C · LB-1", "LB-1"), (TREATMENT, "C · LB-2", "LB-2")]
+
+
+def strip_accents(text: str) -> str:
+    """Simula a un usuario que escribe sin tildes: quita tildes y diéresis, conserva la ñ y las mayúsculas."""
+    import unicodedata
+
+    kept = "".join(ch for ch in unicodedata.normalize("NFD", text)
+                   if unicodedata.category(ch) != "Mn" or ch == "̃")
+    return unicodedata.normalize("NFC", kept)
 
 
 # --- Gold Standard ------------------------------------------------------------------------
@@ -149,8 +148,8 @@ def read_gold(path: Path, index, catalog) -> list[dict]:
             lower = [s["document_id"] for s in item["sources"] if s["document_id"] != doc]
             reachable = None
             if lower:
-                targets, _ = hierarchy_targets(catalog, lower, CURRENT_BASELINE.hierarchy_relations,
-                                               CURRENT_BASELINE.hierarchy_depth)
+                targets, _ = hierarchy_targets(catalog, lower, LB1.hierarchy_relations,
+                                               LB1.hierarchy_depth)
                 reachable = any(t.document_id == doc for t in targets)
             lower_ranks = [catalog.document(d).rank for d in lower if catalog.document(d)]
             if info and lower_ranks and not all(info.rank < r for r in lower_ranks):
@@ -246,9 +245,8 @@ def _mean(values):
     return round(statistics.fmean(values), 3) if values else None
 
 
-def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, dict]] | None, meta: dict,
-                   variants: list[tuple] | None = None) -> None:
-    variants = variants or VARIANTS
+def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, dict]], meta: dict,
+                   variants: list[tuple]) -> None:
     import openpyxl
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -259,7 +257,7 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
     wb = openpyxl.Workbook()
 
     def sheet(title, header, widths, rows, result_from=None):
-        ws = wb.create_sheet(title)
+        ws = wb.create_sheet(title[:31])  # Excel no admite nombres de hoja de más de 31 caracteres
         ws.append(header)
         for i, cell in enumerate(ws[1], 1):
             cell.font = Font(bold=True, color="FFFFFF")
@@ -304,7 +302,7 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
                "manual" if any(x["mapping"] == "manual" for x in item["sources"]) else "automático",
                " | ".join(item["notes"])]
         for key, *_ in variants:
-            r = (results or {}).get(key, {}).get(item["id"])
+            r = results.get(key, {}).get(item["id"])
             row += [r["recall@3"] if r else None, _yn(r.get("art_mayor_en_contexto")) if r and m else (None if not r else "N/A")]
         rows.append(row)
     ws = sheet("Material", header, [6, 10, 16, 50, 8, 22, 8, 22, 26, 10, 18, 26, 22, 22, 26, 26, 11, 45] + [14] * (2 * len(variants)),
@@ -321,13 +319,12 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
                "Recall fuentes (contexto)", "Recall artículos (contexto)",
                "Precisión artículos (contexto)", "Aportes jerarquía (esperados)",
                "Ruido jerarquía", "Norma de mayor rango en contexto", "Art. de mayor rango en contexto",
-               "Mayor rango aportado por jerarquía", "Tokens contexto", "Tiempo total (ms)", "Rerank (ms)",
-               "Jerarquía (ms)", "Ref. Guía: Top-5 fragmentos → artículo", "Ref. Recall@1 fragm.",
+               "Mayor rango aportado por jerarquía", "Tokens contexto", "Tiempo total (ms)", "Jerarquía (ms)", "Ref. Guía: Top-5 fragmentos → artículo", "Ref. Recall@1 fragm.",
                "Ref. Recall@3 fragm.", "Ref. Recall@5 fragm.", "Ref. RR fragm.", "Avisos"]
-    for key, label, hier, _ in variants:
+    for key, label, *_ in variants:
         rows = []
         for item in gold:
-            r = (results or {}).get(key, {}).get(item["id"])
+            r = results.get(key, {}).get(item["id"])
             if not r:
                 rows.append([item["id"], item["estrato"], item["tipo_jerarquia"]])
                 continue
@@ -345,17 +342,17 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
                          r["recall_fuentes_contexto"],
                          r["recall_articulos_contexto"] and round(r["recall_articulos_contexto"], 3),
                          r["precision_articulos_contexto"] and round(r["precision_articulos_contexto"], 3),
-                         ", ".join(r["jerarquia_aportes"]) if hier else "N/A",
-                         ", ".join(r["jerarquia_ruido"]) if hier else "N/A",
+                         ", ".join(r["jerarquia_aportes"]),
+                         ", ".join(r["jerarquia_ruido"]),
                          _yn(r.get("norma_mayor_en_contexto")) if m else "N/A",
                          _yn(r.get("art_mayor_en_contexto")) if m else "N/A",
-                         (_yn(r.get("mayor_por_jerarquia")) if hier else "N/A") if m else "N/A",
-                         r["tokens"], r["tiempo_total_ms"], r["tiempo_rerank_ms"], r["tiempo_jerarquia_ms"],
+                         _yn(r.get("mayor_por_jerarquia")) if m else "N/A",
+                         r["tokens"], r["tiempo_total_ms"], r["tiempo_jerarquia_ms"],
                          "\n".join(f"{i}. {u}" for i, u in enumerate(r["top5"], 1)),
                          r["recall@1_frag"], r["recall@3_frag"], r["recall@5_frag"], round(r["rr_frag"], 3),
                          " | ".join(r["warnings"])])
         sheet(label, vheader, [6, 10, 16, 8, 9, 34, 9, 8, 8, 8, 8, 8, 8, 10, 10, 7, 9, 9, 9, 22, 28,
-                               10, 10, 10, 9, 9, 9, 9, 26, 9, 9, 9, 9, 30], rows, result_from=4)
+                               10, 10, 10, 9, 9, 9, 26, 9, 9, 9, 9, 30], rows, result_from=4)
 
     # Resumen
     ws = wb.create_sheet("Resumen")
@@ -389,7 +386,7 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
             for vkey, *_ in variants:
                 vals = []
                 for it in items:
-                    r = (results or {}).get(vkey, {}).get(it["id"])
+                    r = results.get(vkey, {}).get(it["id"])
                     if r is None or (mkey.endswith("mayor_en_contexto") and not it["mayor"]):
                         continue
                     v = r.get(mkey)
@@ -398,7 +395,7 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
             ws.append(line)
         ws.append([])
     if meta.get("comparisons"):
-        ws.append(["Comparación pareada con y sin rerank (Wilcoxon; victorias / derrotas / empates del rerank)"])
+        ws.append(["Comparación pareada: variante frente a su control (Wilcoxon; victorias / derrotas / empates de la variante)"])
         ws[f"A{ws.max_row}"].font = Font(bold=True)
         for line in meta["comparisons"]:
             ws.append(line)
@@ -423,18 +420,18 @@ def write_workbook(path: Path, gold: list[dict], results: dict[str, dict[str, di
 
 
 METHODOLOGY = [
-    ["Objetivo", "Decidir si se mantiene el rerank (bge-reranker-base) en la etapa /retrieve: prueba de un solo factor "
-                 "(con / sin rerank) sobre B y C, con los demás parámetros de LB-1 fijos. Sin LLM."],
+    ["Objetivo", "Comparar la recuperación de LB-1 y LB-2 en la arquitectura C sin rerank. Las dos tienen los mismos "
+                 "fragmentos, artículos y parámetros; LB-2 busca con encabezado de contexto y sin tildes. Sin LLM."],
     ["Preguntas", "Las 50 del Gold Standard v4 (Q31–Q50 en borrador hasta su validación)."],
     ["Recall@k", "Sobre artículos deduplicados (lo que recibe el LLM): una fuente esperada (Fuente 1 o 2) cuenta si "
                  "uno de sus artículos está entre los k primeros artículos del contexto. Orden: artículos base en el "
-                 "orden en que entran (rerank o, sin rerank, fusión RRF) y luego los de la capa jerárquica (C). "
+                 "orden en que entran (fusión RRF) y luego los de la capa jerárquica. "
                  "k = 1, 3, 5. Recall = fuentes halladas / fuentes. RR = 1 / posición del primer artículo esperado."],
     ["Ref. fragmentos", "Como referencia se conserva la definición literal de la Guía (k primeros fragmentos del "
                         "Top-5, donde dos fragmentos del mismo artículo ocupan dos posiciones)."],
-    ["Recall@20 (techo)", "Fuentes con algún fragmento entre los 20 candidatos de la búsqueda híbrida: es igual con y "
-                          "sin rerank y es el máximo que el rerank puede llevar al contexto base."],
-    ["Contexto final", "Artículos que llegan al prompt (base + capa jerárquica en C). Recall de fuentes y de artículos, "
+    ["Recall@20 (techo)", "Fuentes con algún fragmento entre los 20 candidatos de la búsqueda híbrida: es el "
+                          "máximo que puede llegar al contexto base."],
+    ["Contexto final", "Artículos que llegan al prompt (base + capa jerárquica). Recall de fuentes y de artículos, "
                        "precisión de artículos (esperados / artículos del contexto), tokens."],
     ["Mayor rango", "Norma y artículo de mayor rango según el Gold Standard: si llegan al contexto y si los aportó la "
                     "capa jerárquica. Solo preguntas de jerarquía con norma de mayor rango definida."],
@@ -473,22 +470,26 @@ def _wilcoxon(a, b):
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=["material", "run", "recompute"])
+    parser.add_argument("step", choices=["run", "recompute"])
     parser.add_argument("--config", type=Path, default=ROOT / "config/local.json")
     parser.add_argument("--gold", type=Path)
     parser.add_argument("--questions", help="IDs separados por coma (por defecto, las 50).")
-    parser.add_argument("--variants", help="Variantes separadas por coma (por defecto, las 4).")
+    parser.add_argument("--variants", help="C-sin-rerank (LB-1), C-LB2 (por defecto, las dos).")
     parser.add_argument("--out-dir", type=Path, default=OUT_DIR)
-    parser.add_argument("--workbook", default=WORKBOOK,
-                        help="Nombre del Excel. Con «recompute» y --variants, arma un libro solo con esas variantes.")
+    parser.add_argument("--workbook", default=WORKBOOK, help="Nombre del Excel.")
+    parser.add_argument("--sin-tildes", action="store_true",
+                        help="Ejecuta las preguntas sin tildes ni diéresis (conserva la ñ), como un usuario que no las escribe.")
     args = parser.parse_args()
 
     config, gold, index = _common(args)
     methodology = list(METHODOLOGY)
-    if args.variants and all(v.startswith("C-") for v in args.variants.split(",")):
-        methodology.insert(0, ["Alcance", "Libro solo con la arquitectura C (RAG jerárquico, la integrada en la app), "
-                                          "con y sin rerank. Mismos resultados que el libro completo de B y C."])
-    meta = {"baseline": CURRENT_BASELINE.id, "methodology": methodology,
+    if args.sin_tildes:
+        methodology.insert(0, ["Alcance", "Preguntas SIN TILDES (conservan la ñ)."])
+    wanted = [v.strip() for v in args.variants.split(",")] if args.variants else [v[0] for v in VARIANTS]
+    variants = [v for v in VARIANTS if v[0] in wanted]
+    if len(variants) != len(set(wanted)):
+        parser.error(f"Variantes disponibles: {', '.join(v[0] for v in VARIANTS)}")
+    meta = {"baseline": " y ".join(v[2] for v in variants), "methodology": methodology,
             "fecha": datetime.now().strftime("%Y-%m-%d %H:%M")}
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "gold_v4_unidades.json").write_text(json.dumps(gold, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -496,47 +497,34 @@ def main() -> None:
         for note in item["notes"]:
             print(f"[mapeo] {item['id']}: {note}")
 
-    if args.step == "material":
-        write_workbook(args.out_dir / args.workbook, gold, None, meta)
-        print(f"Material: {args.out_dir / args.workbook}")
-        return
-
     if args.step == "recompute":
-        # Recalcula las métricas desde resultados.jsonl, sin volver a recuperar.
+        # Recalcula las métricas desde resultados.jsonl, sin volver a recuperar ni modificar ese archivo.
         by_id = {it["id"]: it for it in gold}
-        results = {}
-        for line in open(args.out_dir / "resultados.jsonl", encoding="utf-8"):
-            row = json.loads(line)
-            key, qid = row.pop("variant"), row.pop("id")
-            if "recall@1_frag" not in row:  # ejecución anterior: Recall@k y RR eran por fragmentos
-                for k in (1, 3, 5):
-                    row[f"recall@{k}_frag"] = row[f"recall@{k}"]
-                row["rr_frag"] = row["rr"]
-            results.setdefault(key, {})[qid] = article_metrics(by_id[qid], row)
-        with open(args.out_dir / "resultados.jsonl", "w", encoding="utf-8") as fh:
-            for key, rows in results.items():
-                for qid, row in rows.items():
-                    fh.write(json.dumps({"variant": key, "id": qid, **row}, ensure_ascii=False, default=str) + "\n")
-        finish(args, gold, results, meta)
+        results: dict[str, dict[str, dict]] = {}
+        with open(args.out_dir / "resultados.jsonl", encoding="utf-8") as fh:
+            for line in fh:
+                row = json.loads(line)
+                key, qid = row.pop("variant"), row.pop("id")
+                results.setdefault(key, {})[qid] = article_metrics(by_id[qid], row)
+        finish(args, gold, results, meta, [v for v in variants if v[0] in results])
         return
 
     from query.engine import RetrievalEngine
 
     qids = set(q.strip() for q in args.questions.split(",")) if args.questions else None
     items = [it for it in gold if qids is None or it["id"] in qids]
-    wanted = set(args.variants.split(",")) if args.variants else None
-    variants = [v for v in VARIANTS if wanted is None or v[0] in wanted]
 
     t0 = time.perf_counter()
     engine = RetrievalEngine.from_config(config)
     print(f"Recursos cargados en {time.perf_counter() - t0:.1f} s")
-    results: dict[str, dict[str, dict]] = {}
+    results = {}
     raw = open(args.out_dir / "resultados.jsonl", "w", encoding="utf-8")
     try:
-        for key, label, hier, rr in variants:
+        for key, _, profile in variants:
             results[key] = {}
             for item in items:
-                out = engine.retrieve(item["pregunta"], rerank=rr, hierarchy=hier)
+                question = strip_accents(item["pregunta"]) if args.sin_tildes else item["pregunta"]
+                out = engine.retrieve(question, rerank=False, hierarchy=True, profile=profile)
                 row = evaluate(item, out, index)
                 results[key][item["id"]] = row
                 raw.write(json.dumps({"variant": key, "id": item["id"], **row}, ensure_ascii=False, default=str) + "\n")
@@ -546,35 +534,24 @@ def main() -> None:
     finally:
         raw.close()
         engine.close()
-    finish(args, gold, results, meta)
+    finish(args, gold, results, meta, variants)
 
 
-def finish(args, gold, results, meta) -> None:
+def finish(args, gold, results, meta, variants) -> None:
     comparisons = []
-    archs = sorted({v.split("-")[0] for v in args.variants.split(",")}) if args.variants else ("B", "C")
-    for arch in archs:
-        on, off = results.get(f"{arch}-rerank"), results.get(f"{arch}-sin-rerank")
-        if not on or not off:
-            continue
-        ids = [i for i in on if i in off]
+    control, treat = results.get(CONTROL), results.get(TREATMENT)
+    if control and treat and len(variants) == 2:
+        ids = [i for i in treat if i in control]
         for mkey, mlabel in [("recall@1", "Recall@1"), ("recall@3", "Recall@3"), ("recall@5", "Recall@5"),
                              ("rr", "RR"), ("recall_fuentes_contexto", "Recall fuentes (contexto)"),
                              ("recall_articulos_contexto", "Recall artículos (contexto)"),
                              ("recall@3_frag", "Ref. Recall@3 por fragmentos")]:
-            a = [off[i][mkey] or 0 for i in ids]
-            b = [on[i][mkey] or 0 for i in ids]
+            a = [control[i][mkey] or 0 for i in ids]
+            b = [treat[i][mkey] or 0 for i in ids]
             wlt, test = _wilcoxon(a, b)
-            comparisons.append([f"{arch} · {mlabel}", f"sin {statistics.fmean(a):.3f} → con {statistics.fmean(b):.3f}",
-                                wlt, test])
+            comparisons.append([f"C · LB-2 frente a LB-1 · {mlabel}",
+                                f"LB-1 {statistics.fmean(a):.3f} → LB-2 {statistics.fmean(b):.3f}", wlt, test])
     meta["comparisons"] = comparisons
-    wanted = set(args.variants.split(",")) if args.variants else None
-    variants = [v for v in VARIANTS if (wanted is None or v[0] in wanted) and v[0] in results]
-    if wanted:  # libro parcial (p. ej. solo C): también su propio JSONL
-        stem = Path(args.workbook).stem.replace("Pruebas_Recall_Retrieve_", "")
-        with open(args.out_dir / f"resultados_{stem}.jsonl", "w", encoding="utf-8") as fh:
-            for key, *_ in variants:
-                for qid, row in results[key].items():
-                    fh.write(json.dumps({"variant": key, "id": qid, **row}, ensure_ascii=False, default=str) + "\n")
     write_workbook(args.out_dir / args.workbook, gold, results, meta, variants)
     print(f"Resultados: {args.out_dir / args.workbook}")
     for line in comparisons:

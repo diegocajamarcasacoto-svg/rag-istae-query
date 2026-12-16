@@ -6,6 +6,8 @@ from typing import Any
 from qdrant_client import QdrantClient, models
 from sentence_transformers import SentenceTransformer
 
+from query.text_normalization import normalize
+
 
 def load_e5(config: dict[str, Any]) -> SentenceTransformer:
     path = config["e5_model_path"]
@@ -35,12 +37,19 @@ def open_client(config: dict[str, Any]) -> QdrantClient:
     return client
 
 
-def vector_search(client: QdrantClient, config: dict[str, Any], vector: list[float], limit: int):
-    return client.query_points(collection_name=config["collection_name"], query=vector, limit=limit, with_payload=True).points
+def _vector_name(config: dict[str, Any]) -> str | None:
+    """Vector con nombre de la colección (``e5``, ``e5_ctx``) o ``None`` para el vector sin nombre de LB-1."""
+    return config.get("vector_name") or None
 
 
-def bm25_search(client: QdrantClient, config: dict[str, Any], text: str, limit: int):
-    return client.query_points(collection_name=config["collection_name"], query=models.TextQuery(text=text), using="text", limit=limit, with_payload=True).points
+def _text_query(config: dict[str, Any], text: str) -> tuple[models.TextQuery, str]:
+    """Consulta léxica sobre el campo configurado, normalizada igual que ese campo al indexarse.
+
+    El Qdrant local solo admite índices de texto con tokenización por defecto: la normalización (sin
+    tildes) la hace la aplicación con ``query.text_normalization``, la misma función que ingestión.
+    """
+    mode = config.get("query_normalization") or "none"
+    return models.TextQuery(text=normalize(text, mode)), config.get("text_field") or "text"
 
 
 def document_filter(document_ids: Sequence[str] | None) -> models.Filter | None:
@@ -62,11 +71,12 @@ def hybrid_search(
 ):
     """Vector + BM25 fusionados con RRF; ``document_ids`` restringe ambas búsquedas."""
     query_filter = document_filter(document_ids)
+    text_query, text_field = _text_query(config, text)
     return client.query_points(
         collection_name=config["collection_name"],
         prefetch=[
-            models.Prefetch(query=vector, limit=prefetch_k, filter=query_filter),
-            models.Prefetch(query=models.TextQuery(text=text), using="text", limit=prefetch_k, filter=query_filter),
+            models.Prefetch(query=vector, using=_vector_name(config), limit=prefetch_k, filter=query_filter),
+            models.Prefetch(query=text_query, using=text_field, limit=prefetch_k, filter=query_filter),
         ],
         query=models.RrfQuery(rrf=models.Rrf(k=rrf_k)),
         query_filter=query_filter,

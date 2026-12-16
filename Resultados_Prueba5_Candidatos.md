@@ -1,5 +1,7 @@
 # Resultados de la Prueba 5: profundidad de candidatos antes del reranking (20 frente a 50)
 
+> **Nota (2026-12-03):** `eval_candidate_depth.py` ya no está en el repositorio. Los scripts eliminados en la limpieza se pueden recuperar del historial de git (commit `3c49fbf`).
+
 **Fecha de ejecución:** 2026-11-07
 **Resultado:** se ratifica `candidate_k` = `prefetch_k` = **20** en la línea base LB-1. La variante 50 se descarta.
 **Alcance:** muestra de 10 preguntas del Gold Standard (ver «Limitaciones»).

@@ -5,6 +5,9 @@
   "units_path": "C:/RAG-ISTAE/storage/outputs/units.jsonl",
   "catalog_path": "C:/RAG-ISTAE/storage/catalog/catalogo_normativo.json",
   "collection_name": "istae_chunks_e5_base",
+  "vector_name": null,
+  "text_field": "text",
+  "query_normalization": "none",
   "normalize_embeddings": true,
   "max_seq_length": 512
 }

@@ -75,11 +75,9 @@ Modelo de reranking actual: `bge-reranker-base` (más liviano que `bge-reranker-
 Todos los scripts usan `config/local.json` por defecto y aceptan `--config` para indicar otra ruta. Con los recursos ya disponibles, la recuperación funciona offline; los scripts nunca descargan modelos. Solo la generación requiere conexión. Ejemplos:
 
 ```powershell
-python .\scripts\search_vectors.py "Art. 357 Constitucion" 
-python .\scripts\search_qdrant_bm25.py "Art. 357 Constitucion"
-python .\scripts\search_hybrid.py "Art. 357 Constitucion" --rrf-k 60
-python .\scripts\search_reranked.py "Art. 357 Constitucion" --candidate-k 20 --prefetch-k 20 --rrf-k 60
-python .\scripts\inspect_qdrant.py --chunk-id INT08:00055 --neighbors 1
+python .\scripts\query_rag.py "Art. 357 Constitucion" --no-generation --show-context --retrieval-mode hierarchical
+python .\scripts\serve_retrieval.py                 # POST /retrieve, con LB-1 y LB-2
+python .\scripts\eval_recall_retrieve.py run        # 50 preguntas del Gold Standard v4: LB-1 frente a LB-2
 ```
 
 No ejecute Query mientras Ingestion traslada o indexa la persistencia Qdrant local.
@@ -159,7 +157,7 @@ Alternativa al Context Builder que no usa heurísticas en tiempo de consulta. La
 python .\scripts\query_rag.py "¿Qué requisitos necesito cumplir para que me declaren egresado?" --expansion units --generation-config .\config\generation.openrouter.json --tag units
 ```
 
-`--expansion neighbors` (predeterminado) conserva el Context Builder como línea base de comparación.
+`--expansion neighbors` (solo con `--no-generation`) conserva el Context Builder como línea base de comparación.
 
 ## Recuperación jerárquica (`--retrieval-mode hierarchical`, arquitectura C)
 
@@ -291,7 +289,12 @@ Casos pendientes de validación jurídica:
 
 Servicio HTTP (FastAPI) que carga E5, el reranker, `units.jsonl`, el catálogo y Qdrant **una sola vez** y atiende consultas de B y C. No genera respuesta: `rag-istae-api` arma el prompt y llama al LLM con su propio modelo. Contrato completo, ejemplos y variables de entorno: [`docs/contrato_retrieve.md`](docs/contrato_retrieve.md). Para instalarlo en otro equipo con el paquete de datos (sin reindexar): [`docs/guia_ambiente_local.md`](docs/guia_ambiente_local.md). Para publicarlo en Hugging Face Spaces (Docker): [`docs/guia_publicacion_huggingface.md`](docs/guia_publicacion_huggingface.md). Integración de B/C en `rag-istae-api` y `rag-istae-web`, independiente de A/AJ y con los artículos tomados de la respuesta de `/retrieve`: [`docs/guia_integracion_api.md`](docs/guia_integracion_api.md).
 
-- **Request:** `question` (en una conversación, la primera pregunta del usuario), `rerank` (por defecto `false`; ver «Decisión: rerank sí o no»), `hierarchy` (`false` = B, `true` = C), `document_ids` opcional; `turn`, `question_id` y `tag` solo para el registro; `debug`. Los parámetros de la línea base no se aceptan en el request (422): los fija `query.baseline.CURRENT_BASELINE` (LB-1).
+- **Request:** `question` (en una conversación, la primera pregunta del usuario), `rerank` (por defecto `false`; ver «Decisión: rerank sí o no»), `hierarchy` (`false` = B, `true` = C), `baseline` (`"LB-1"` por defecto o `"LB-2"`; contrato 1.1), `document_ids` opcional; `turn`, `question_id` y `tag` solo para el registro; `debug`. Los parámetros de cada línea base no se aceptan en el request (422): los fijan los perfiles de `query.baseline.PROFILES`.
+- **Líneas base que conviven:**
+  - `LB-1`, por defecto, sobre `istae_chunks_e5_base`;
+  - `LB-2`, sobre `istae_chunks_e5_v2`, con encabezado de contexto y búsqueda léxica sin tildes. Tiene los mismos parámetros que LB-1, y el LLM recibe el mismo texto.
+
+  Comparten modelos y cliente Qdrant. `/health` informa cuáles están disponibles: LB-2 requiere que su colección esté en el Qdrant del despliegue; si falta, responde 422 al pedirla. Resultados: `Resultados_Prueba_Coleccion_v2.md`.
 - **Response:** artículos (`unit_id`, norma, rango, texto, `score`, `origin` base o jerarquía), `context` ya renderizado en el formato de la API, tokens estimados, `cached`, `index_version` y tiempos.
 - **Mismo pipeline que los scripts:** `query.pipeline.run_units_pipeline` lo usan `query_rag.py` (rama `--expansion units`) y el motor residente `query.engine.RetrievalEngine`.
 - **Caché:** LRU por (pregunta, `rerank`, `hierarchy`, `document_ids`); los turnos de seguimiento de una conversación no repiten la recuperación.
@@ -435,7 +438,6 @@ Los tests usan mocks/fakes y no requieren conectar con Qdrant ni con un LLM, rei
 | BM25 nativo de Qdrant | Implementado |
 | Recuperación híbrida con RRF | Implementada |
 | Reranking BGE (`bge-reranker-base`) | Implementado, opcional (`--no-rerank`) |
-| Inspección de chunks y vecinos | Implementada (`inspect_qdrant.py`) |
 | Context Builder (expansión por vecinos) | Anterior; solo recuperación (`--expansion neighbors --no-generation`), para comparar en la Fase 7 |
 | Expansión por artículo (`--expansion units`) | Implementada y predeterminada (línea base LB-1); pendiente de evaluar contra el Gold Standard |
 | Recuperación jerárquica (`--retrieval-mode hierarchical`, arquitectura C) | Implementada, con línea base LB-1 (ver «Línea base B/C»); variantes solo ante errores observados |

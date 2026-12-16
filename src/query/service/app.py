@@ -2,9 +2,10 @@
 
     uvicorn query.service.app:create_app --factory      (o scripts/serve_retrieval.py)
 
-- ``GET /health``: estado, línea base y versión del índice (sin secretos).
+- ``GET /health``: estado, líneas base disponibles y versión del índice (sin secretos).
 - ``POST /retrieve``: artículos + contexto renderizado para B (``hierarchy=false``)
-  o C (``hierarchy=true``). No genera respuesta: la API arma el prompt y llama al LLM.
+  o C (``hierarchy=true``), con la línea base elegida (``baseline``: LB-1 por defecto o LB-2).
+  No genera respuesta: la API arma el prompt y llama al LLM.
 
 Conversación (línea base): una conversación = un tema. La API envía siempre la
 primera pregunta del usuario, así que los turnos de seguimiento obtienen el mismo
@@ -52,7 +53,8 @@ class RetrievalCache:
 
     @staticmethod
     def key(request: RetrieveRequest) -> tuple:
-        return (request.question, request.rerank, request.hierarchy, tuple(sorted(request.document_ids or ())))
+        return (request.baseline, request.question, request.rerank, request.hierarchy,
+                tuple(sorted(request.document_ids or ())))
 
     def get(self, key: tuple) -> RetrievalOutput | None:
         with self._lock:
@@ -123,7 +125,7 @@ def create_app(
             LOGGER.exception("No se pudo registrar la ejecución %s.", record.get("run_id"))
 
     def base_record(run_id: str, body: RetrieveRequest, engine: Any) -> dict[str, Any]:
-        params = engine.params
+        params = engine.profiles[body.baseline].params
         return {
             "run_id": run_id,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
@@ -144,7 +146,7 @@ def create_app(
                 "turn": body.turn,
             },
             "baseline": params.to_dict(),
-            "index_version": engine.index_version,
+            "index_version": engine.index_version_for(body.baseline),
             "service": settings.describe(),
         }
 
@@ -167,6 +169,10 @@ def create_app(
         unknown = sorted(set(body.document_ids or ()) - set(engine.document_ids))
         if unknown:
             raise HTTPException(status_code=422, detail=f"document_ids desconocidos: {', '.join(unknown)}")
+        reason = engine.profile_reason(body.baseline)
+        if reason:
+            raise HTTPException(status_code=422,
+                                detail=f"La línea base {body.baseline} no está disponible en este despliegue: {reason}")
 
         run_id = new_run_id()
         record = base_record(run_id, body, engine)
@@ -178,6 +184,7 @@ def create_app(
             if output is None:
                 output = engine.retrieve(
                     body.question, rerank=body.rerank, hierarchy=body.hierarchy, document_ids=body.document_ids,
+                    profile=body.baseline,
                 )
                 cache.put(key, output)
         except Exception as exc:  # noqa: BLE001
@@ -210,18 +217,19 @@ def create_app(
                     "engine_load": {stage: _ms(value) for stage, value in engine.load_timings.items()},
                     "from_cache": cached,
                 },
-                "baseline_params": engine.params.to_dict(),
+                "baseline_params": engine.profiles[body.baseline].params.to_dict(),
+                "representation": engine.profiles[body.baseline].representation.to_config(),
             }
         return RetrieveResponse(
             run_id=run_id,
-            baseline=engine.params.id,
+            baseline=body.baseline,
             mode=Mode(rerank=body.rerank, hierarchy=body.hierarchy, architecture="C" if body.hierarchy else "B"),
             units=output.units,
             context=output.context,
             tokens_estimated=output.tokens_estimated,
             warnings=output.warnings,
             cached=cached,
-            index_version=engine.index_version,
+            index_version=engine.index_version_for(body.baseline),
             timings_ms={"total": _ms(total)},
             debug=debug,
         )

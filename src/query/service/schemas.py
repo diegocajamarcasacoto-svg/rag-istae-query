@@ -1,9 +1,13 @@
 """Contrato de ``POST /retrieve`` (ver ``docs/contrato_retrieve.md``).
 
-El request solo elige qué arquitectura se ejecuta (``rerank``, ``hierarchy``) y,
-opcionalmente, a qué normas se limita la búsqueda. Los parámetros de la línea
-base (top_k, candidatos, RRF, presupuestos, topes de jerarquía) los fija el
-servidor: cualquier campo desconocido, como ``top_k`` o ``history``, da 422.
+El request elige la línea base (``baseline``: ``LB-1`` por defecto o ``LB-2``), la
+arquitectura (``rerank``, ``hierarchy``) y, opcionalmente, a qué normas se limita la
+búsqueda. Los parámetros de cada línea base (top_k, candidatos, RRF, presupuestos,
+topes de jerarquía, representación) los fija el servidor en ``query.baseline.PROFILES``:
+cualquier campo desconocido, como ``top_k`` o ``history``, da 422.
+
+Versión 1.1 (2026-11-20): se agrega ``baseline``. Es compatible con 1.0: sin el campo
+se usa LB-1, que responde exactamente igual que antes.
 """
 
 from __future__ import annotations
@@ -12,7 +16,9 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-CONTRACT_VERSION = "1.0"
+from query.baseline import DEFAULT_PROFILE_ID, PROFILES, normalize_profile_id
+
+CONTRACT_VERSION = "1.1"
 
 
 class RetrieveRequest(BaseModel):
@@ -28,6 +34,11 @@ class RetrieveRequest(BaseModel):
                     "(Gold Standard v4) sin rerank fue igual o mejor y unas 6 veces más rápido.",
     )
     hierarchy: bool = Field(False, description="false = arquitectura B; true = C (agrega normas superiores).")
+    baseline: str = Field(
+        DEFAULT_PROFILE_ID,
+        description=f"Línea base: {', '.join(PROFILES)} (por defecto {DEFAULT_PROFILE_ID}). LB-2 busca con encabezado "
+                    "de contexto y sin tildes en la colección v2; el texto que recibe el LLM es el mismo.",
+    )
     document_ids: list[str] | None = Field(
         None, max_length=100, description="Limita la búsqueda base a estas normas (p. ej. [\"INT08\"]).",
     )
@@ -43,6 +54,11 @@ class RetrieveRequest(BaseModel):
         if not value:
             raise ValueError("La pregunta está vacía.")
         return value
+
+    @field_validator("baseline")
+    @classmethod
+    def _known_baseline(cls, value: str) -> str:
+        return normalize_profile_id(value)
 
     @field_validator("document_ids")
     @classmethod
