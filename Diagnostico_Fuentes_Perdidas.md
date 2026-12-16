@@ -1,5 +1,7 @@
 # Diagnóstico de las fuentes que no llegan a los 20 candidatos
 
+> **Nota (2026-12-03):** `diagnose_missed_sources.py` ya no está en el repositorio. Los scripts eliminados en la limpieza se pueden recuperar del historial de git (commit `3c49fbf`).
+
 **Fecha:** 2026-11-14 · **Rama:** `mejoras-recuperacion` · **Línea base:** LB-1 (búsqueda híbrida E5 + BM25, `prefetch_k` = `candidate_k` = 20, RRF k = 60) · **Gold Standard:** v4, 50 preguntas, 81 fuentes esperadas (Fuente 1 y Fuente 2).
 
 **Resultado:** 21 de las 81 fuentes (26 %) no aparecen entre los 20 candidatos. Las 21 se reparten en tres grupos según *qué tan lejos* quedan (5, 8 y 8) y en seis causas según *por qué* quedan fuera. 13 de las 21 están cerca del corte; las otras 8 requieren cambiar la representación del texto o de la pregunta.

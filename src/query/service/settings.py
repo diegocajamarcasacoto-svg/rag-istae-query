@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from query.config import REQUIRED
+from query.config import REQUIRED, apply_retrieval_defaults
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CONFIG = REPO_ROOT / "config" / "local.json"
@@ -34,6 +34,8 @@ ENV_OVERRIDES = {
     "RAG_CATALOG_PATH": "catalog_path",
     "RAG_COLLECTION": "collection_name",
 }
+# La representación de cada línea base (colección, vector, campo de texto, normalización) no se configura por
+# entorno: la fijan los perfiles de query.baseline.PROFILES y el request elige el perfil (baseline).
 PATH_KEYS = ("e5_model_path", "reranker_model_path", "qdrant_path", "units_path", "catalog_path")
 TRUE_VALUES = {"1", "true", "yes", "si", "sí"}
 
@@ -73,7 +75,7 @@ def retrieval_config_from_env(env: Mapping[str, str]) -> dict[str, Any]:
         )
     for key in PATH_KEYS:
         config[key] = Path(config[key]).expanduser().resolve()
-    return config
+    return apply_retrieval_defaults(config)
 
 
 def load_settings(env: Mapping[str, str] | None = None) -> ServiceSettings:

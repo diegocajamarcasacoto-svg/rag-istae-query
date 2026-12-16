@@ -1,5 +1,7 @@
 # Prueba de un factor: `top_k` 5 frente a 8
 
+> **Nota (2026-12-03):** `eval_recall_retrieve.py` conserva solo LB-1 y LB-2 en C; las variantes de esta prueba ya no están en el script. Los scripts eliminados en la limpieza se pueden recuperar del historial de git (commit `3c49fbf`).
+
 **Fecha:** 2026-11-14 · **Rama:** `mejoras-recuperacion` · **Gold Standard:** v4, 50 preguntas · **Sin LLM.**
 
 **Resultado:** se mantiene `top_k` = **5**. En C, la arquitectura integrada en la app, pasar 8 fragmentos base no mejora el contexto (recall de fuentes 0,75 → 0,75), cuesta un 31 % más de tokens y baja la precisión. En B la mejora es pequeña (recall de fuentes 0,69 → 0,71, 2 preguntas, p = 0,16), a cambio de un 53 % más de tokens.

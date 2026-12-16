@@ -1,5 +1,7 @@
 # Prueba de un factor: `prefetch_k` 20 frente a 50
 
+> **Nota (2026-12-03):** `eval_recall_retrieve.py` conserva solo LB-1 y LB-2 en C; las variantes de esta prueba ya no están en el script. Los scripts eliminados en la limpieza se pueden recuperar del historial de git (commit `3c49fbf`).
+
 **Fecha:** 2026-11-14 · **Rama:** `mejoras-recuperacion` · **Gold Standard:** v4, 50 preguntas · **Sin LLM.**
 
 **Resultado:** se mantiene `prefetch_k` = **20**. Con 50, el techo de candidatos sube de 0,78 a 0,80, pero las fuentes recuperadas entran en las posiciones 6–20 de los candidatos y no llegan al Top-5. Recall@3, Recall@5 y el contexto final quedan prácticamente iguales (diferencias de ±0,01–0,02, sin significación), y en C la norma de mayor rango llega algo menos (0,96 → 0,92).

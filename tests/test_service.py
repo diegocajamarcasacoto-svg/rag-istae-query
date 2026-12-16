@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from query.baseline import LB1
+from query.baseline import LB1, LB2, PROFILES
 from query.engine import RetrievalOutput
 from query.service.app import create_app
 from query.service.settings import ServiceSettings, load_settings
@@ -18,19 +18,33 @@ HEADERS = {"X-API-Key": KEY}
 
 class FakeEngine:
     params = LB1
+    profiles = PROFILES
     index_version = {"collection": "c", "units_sha256": "u", "catalog_sha256": "k"}
     load_timings = {"e5_load": 1.0}
     document_ids = frozenset({"INT08", "EXT02"})
 
-    def __init__(self, fail: bool = False) -> None:
+    def __init__(self, fail: bool = False, unavailable: dict | None = None) -> None:
         self.calls = []
+        self.profiles_used = []
         self.fail = fail
+        self.unavailable = unavailable or {}
+
+    def profile_reason(self, profile_id):
+        return self.unavailable.get(profile_id, "")
+
+    def index_version_for(self, profile_id):
+        rep = PROFILES[profile_id].representation
+        return {"collection": rep.collection_name, "vector_name": rep.vector_name or "", "text_field": rep.text_field,
+                "query_normalization": rep.query_normalization, "units_sha256": "u", "catalog_sha256": "k"}
 
     def info(self):
-        return {"baseline": "LB-1", "units": 2, "documents": 2, "index_version": self.index_version}
+        return {"baseline": "LB-1", "default_baseline": "LB-1", "units": 2, "documents": 2,
+                "baselines": {pid: {"available": not self.profile_reason(pid)} for pid in PROFILES},
+                "index_version": self.index_version_for("LB-1")}
 
-    def retrieve(self, question, *, rerank=True, hierarchy=False, document_ids=None):
+    def retrieve(self, question, *, rerank=True, hierarchy=False, document_ids=None, profile=None):
         self.calls.append((question, rerank, hierarchy, document_ids))
+        self.profiles_used.append(profile)
         if self.fail:
             raise RuntimeError("Qdrant no responde")
         units = [{"unit_id": "INT08-art12", "document_id": "INT08", "document_name": "Titulación", "rank": 6,
@@ -89,8 +103,10 @@ class ServiceTests(unittest.TestCase):
 
     def test_contract_for_b_and_c(self) -> None:
         b = self._post().json()
-        self.assertEqual(b["contract_version"], "1.0")
+        self.assertEqual(b["contract_version"], "1.1")
         self.assertEqual(b["baseline"], "LB-1")
+        self.assertEqual(b["index_version"]["collection"], "istae_chunks_e5_base")
+        self.assertEqual(self.engine.profiles_used[-1], "LB-1")  # sin «baseline»: LB-1, como en 1.0
         self.assertEqual(b["mode"], {"rerank": False, "hierarchy": False, "architecture": "B"})
         self.assertEqual(b["units"][0]["unit_id"], "INT08-art12")
         self.assertIn("[INT08-art12]", b["context"])
@@ -102,6 +118,40 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(c["mode"]["rerank"])
         self.assertEqual(c["units"][-1]["origin"], "hierarchy")
         self.assertEqual(self.engine.calls[-1][1:3], (True, True))
+
+    def test_baseline_lb2_is_selectable(self) -> None:
+        r = self._post(hierarchy=True, baseline="LB-2").json()
+        self.assertEqual(r["baseline"], "LB-2")
+        self.assertEqual(self.engine.profiles_used[-1], "LB-2")
+        self.assertEqual(r["index_version"]["collection"], "istae_chunks_e5_v2")
+        self.assertEqual(r["index_version"]["vector_name"], "e5_ctx")
+        self.assertEqual(r["index_version"]["query_normalization"], "fold")
+        self.assertEqual(self._post(baseline="lb2").json()["baseline"], "LB-2")  # se normaliza el nombre
+
+    def test_baseline_has_its_own_cache_entry(self) -> None:
+        self._post(hierarchy=True)
+        self._post(hierarchy=True, baseline="LB-2")
+        self._post(hierarchy=True, baseline="LB-1")
+        self.assertEqual(self.engine.profiles_used, ["LB-1", "LB-2"])
+
+    def test_unknown_or_unavailable_baseline(self) -> None:
+        self.assertEqual(self._post(baseline="LB-9").status_code, 422)
+        client = self._client(FakeEngine(unavailable={"LB-2": "no existe la colección istae_chunks_e5_v2"}))
+        response = client.post("/retrieve", json={"question": "q", "baseline": "LB-2"}, headers=HEADERS)
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("no está disponible", response.json()["detail"])
+        self.assertEqual(client.post("/retrieve", json={"question": "q"}, headers=HEADERS).status_code, 200)
+
+    def test_health_lists_baselines(self) -> None:
+        body = self.client.get("/health").json()
+        self.assertEqual(body["default_baseline"], "LB-1")
+        self.assertEqual(set(body["baselines"]), {"LB-1", "LB-2"})
+
+    def test_debug_shows_profile_representation(self) -> None:
+        debug = self._post(debug=True, baseline="LB-2").json()["debug"]
+        self.assertEqual(debug["baseline_params"]["id"], "LB-2")
+        self.assertEqual(debug["representation"]["text_field"], "text_ctx_fold")
+        self.assertEqual(LB2.top_k, LB1.top_k)  # LB-2 solo cambia la representación
 
     def test_follow_up_turns_reuse_cached_context(self) -> None:
         first = self._post(turn=1).json()

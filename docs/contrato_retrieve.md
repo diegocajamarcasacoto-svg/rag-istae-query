@@ -1,4 +1,4 @@
-# Contrato del servicio `POST /retrieve` (versión 1.0)
+# Contrato del servicio `POST /retrieve` (versión 1.1)
 
 Servicio de recuperación de `rag-istae-query` para las arquitecturas **B** (RAG híbrido) y **C** (RAG jerárquico) de `rag-istae-api`. Devuelve los artículos pertinentes y el contexto ya armado en el formato de la API. **No genera respuesta**: la API arma el prompt (`base_es` + `rag_es` [+ `jerarquia_es`] + `<documentos>`), llama al LLM con su propio modelo y verifica las citas.
 
@@ -30,6 +30,19 @@ Documentación interactiva: `http://127.0.0.1:8100/docs`. La carga inicial (E5, 
 | `RAG_LOG_DIR` | Carpeta del registro de llamadas (`-` lo desactiva) | `logs/service` |
 | `RAG_CACHE_SIZE` | Consultas en el caché LRU (`0` lo desactiva) | `128` |
 
+## Líneas base (desde la versión 1.1)
+
+El servicio carga **dos líneas base** y el request elige una con el campo `baseline`. **Si no se envía, se usa LB-1**, que responde exactamente igual que en la versión 1.0. Las dos comparten los modelos, `units.jsonl`, el catálogo y el cliente Qdrant; las define el código (`query.baseline.PROFILES`), no las variables de entorno.
+
+| Línea base | Parámetros | Colección | Vector | Campo de texto (BM25) | Consulta léxica |
+|---|---|---|---|---|---|
+| `LB-1` (por defecto) | `top_k` 5, 20 candidatos, RRF k = 60, 4.000 tokens, capa jerárquica de LB-1 | `istae_chunks_e5_base` | sin nombre | `text` | sin normalizar |
+| `LB-2` | **Los mismos que LB-1** | `istae_chunks_e5_v2` | `e5_ctx` (encabezado + fragmento) | `text_ctx_fold` (encabezado + fragmento, sin tildes) | sin tildes (`fold`) |
+
+- **Lo que recibe el LLM es igual en las dos** (artículos completos, sin encabezado). LB-2 cambia solo cómo se buscan los fragmentos. Resultados: `Resultados_Prueba_Coleccion_v2.md`.
+- **Disponibilidad:** al arrancar, el servicio comprueba que la colección y el vector de cada línea base existan en su Qdrant. Si falta la de LB-2 (por ejemplo, un paquete de datos que solo trae LB-1), `/health` la muestra como no disponible y un request con `"baseline": "LB-2"` responde 422. Si falta la de LB-1, el servicio no arranca.
+- **Caché:** cada línea base tiene sus propias entradas.
+
 ## `GET /health`
 
 Sin autenticación. Responde 200 con el estado, la línea base, el número de artículos y normas, la versión del índice y los tiempos de carga, o 503 si el motor no cargó. No incluye secretos ni rutas locales.
@@ -37,8 +50,15 @@ Sin autenticación. Responde 200 con el estado, la línea base, el número de ar
 ```json
 {
   "status": "ok",
-  "contract_version": "1.0",
+  "contract_version": "1.1",
   "baseline": "LB-1",
+  "default_baseline": "LB-1",
+  "baselines": {
+    "LB-1": {"available": true, "reason": null, "collection_name": "istae_chunks_e5_base", "vector_name": null,
+             "text_field": "text", "query_normalization": "none"},
+    "LB-2": {"available": true, "reason": null, "collection_name": "istae_chunks_e5_v2", "vector_name": "e5_ctx",
+             "text_field": "text_ctx_fold", "query_normalization": "fold"}
+  },
   "units": 2748,
   "documents": 46,
   "index_version": {
@@ -62,6 +82,7 @@ Cabecera obligatoria: `X-API-Key: <RAG_API_KEY>`.
 | `question` | string (1–2.000) | — | Consulta. **En una conversación, la API envía la primera pregunta del usuario** (ver «Conversación»). Los espacios repetidos se normalizan. |
 | `rerank` | bool | `false` | Reordenar los candidatos con `bge-reranker-base`. Por defecto `false` desde el 2026-11-15: en la prueba de un factor (Gold Standard v4, 50 preguntas), sin rerank el resultado fue igual o mejor y unas 6 veces más rápido. Se puede pedir `true` por consulta. |
 | `hierarchy` | bool | `false` | `false` = arquitectura **B**; `true` = **C** (agrega artículos de normas de rango superior relacionadas en el catálogo). |
+| `baseline` | string | `"LB-1"` | Línea base: `"LB-1"` o `"LB-2"` (ver «Líneas base»). Acepta variantes como `"lb2"`. Un nombre desconocido o una línea base no disponible en el despliegue responde 422. LB-2 se evaluó solo en C. |
 | `document_ids` | string[] | todo el corpus | Limita la búsqueda base a esas normas (p. ej. `["INT15"]`). La capa jerárquica puede agregar normas superiores fuera del filtro. |
 | `turn` | int ≥ 1 | — | Solo para el registro: 1 = primera pregunta, > 1 = seguimiento. No afecta la búsqueda ni el caché. |
 | `question_id`, `tag` | string | — | Solo para el registro (Gold Standard, experimento). |
@@ -73,18 +94,18 @@ Cualquier otro campo, como `top_k`, `candidate_k` o `history`, se rechaza con 42
 
 | Campo | Descripción |
 |---|---|
-| `contract_version` | `"1.0"` |
+| `contract_version` | `"1.1"` |
 | `run_id` | Identificador de la llamada en el registro (`logs/service/runs/<run_id>.json`). |
-| `baseline` | Línea base aplicada (`"LB-1"`). |
+| `baseline` | Línea base aplicada (`"LB-1"` o `"LB-2"`). |
 | `mode` | `{rerank, hierarchy, architecture: "B" \| "C"}` |
 | `units[]` | Artículos en el orden en que se envían: primero los de la búsqueda base por relevancia, después los de la jerarquía. Campos: `unit_id` (mismo esquema de IDs que la API: `INT08-art12`), `document_id`, `document_name`, `rank` (1 = mayor jerarquía), `label`, `title`, `text` (texto del artículo; si es parcial, con `[…]` en los tramos omitidos), `partial`, `score` (del reranker; sin rerank, el de la fusión RRF), `origin` (`base` \| `hierarchy`) y `matched_chunk_ids`. |
 | `context` | Bloque de documentos listo para `<documentos>…</documentos>`, en el formato de la API: `=== [DOC] Nombre ===` y `[unit_id] texto`. En C, como AJ: escala jerárquica, normas por rango con emisor, «incluida por jerarquía» y relaciones entre las normas presentes. |
 | `tokens_estimated` | Tokens estimados de `context` (bytes UTF-8 / 4). |
 | `warnings` | Avisos del pipeline, por ejemplo «sin normas superiores relacionadas». |
 | `cached` | `true` si el resultado salió del caché. |
-| `index_version` | Colección y sha256 de `units.jsonl` y del catálogo: identifican qué índice produjo la respuesta. |
+| `index_version` | Representación de la línea base aplicada (`collection`, `vector_name`, `text_field`, `query_normalization`) y sha256 de `units.jsonl` y del catálogo: identifican qué índice produjo la respuesta. |
 | `timings_ms` | `{total}` de la llamada. |
-| `debug` | Solo con `debug: true`: `candidates`, `ranked`, `excluded_units`, `hierarchy`, `document_order`, `timings_ms` y `baseline_params`. |
+| `debug` | Solo con `debug: true`: `candidates`, `ranked`, `excluded_units`, `hierarchy`, `document_order`, `timings_ms`, `baseline_params` y `representation`. |
 
 ### Errores
 
@@ -94,6 +115,7 @@ Cualquier otro campo, como `top_k`, `candidate_k` o `history`, se rechaza con 42
 | 422 | Pregunta vacía, `document_ids` vacío o desconocido, `turn` < 1, o un campo no admitido (`top_k`, `history`, …). |
 | 503 | El motor no cargó (por ejemplo, falta `units.jsonl`). `/health` informa la causa. |
 | 500 | Error interno. El detalle solo incluye el `run_id`; la causa queda en el registro. |
+| 422 | `baseline` desconocido, o línea base no disponible en este despliegue (falta su colección o su vector). |
 
 ### Ejemplo real (Q27, arquitectura C, 2026-11-07)
 

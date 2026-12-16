@@ -1,5 +1,7 @@
 # Guía técnica para la evaluación del sistema RAG-ISTAE
 
+> **Nota (2026-12-03):** esta guía documenta las pruebas hechas con los scripts `search_*.py`, `inspect_qdrant.py` y `eval_candidate_depth.py`, que ya no están en el repositorio. La evaluación vigente es `scripts/eval_recall_retrieve.py`. Los scripts eliminados en la limpieza se pueden recuperar del historial de git (commit `3c49fbf`).
+
 **Documento de trabajo para la evaluación de recuperación de información**
 
 ## 1. Objetivo de esta guía

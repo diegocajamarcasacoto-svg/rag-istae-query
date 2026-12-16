@@ -1,5 +1,7 @@
 # Resultados de la prueba de reranking: con o sin `bge-reranker-base` (B y C)
 
+> **Nota (2026-12-03):** `eval_recall_retrieve.py` conserva solo LB-1 y LB-2 en C; las variantes de esta prueba ya no están en el script. Los scripts eliminados en la limpieza se pueden recuperar del historial de git (commit `3c49fbf`).
+
 **Fecha de ejecución:** 2026-11-13 · **Decisión aplicada:** 2026-11-15
 **Resultado:** el servicio `/retrieve` usa **`rerank: false` por defecto**. Sin rerank, la recuperación es igual o mejor en todas las métricas de orden y de contexto, en B y en C, y unas **6 veces más rápida**. Ninguna diferencia en recall es estadísticamente significativa; la conclusión es «el rerank no aporta», no «el rerank empeora».
 **Alcance:** las 50 preguntas del Gold Standard v4 (Q31–Q50 en borrador), sin LLM.
